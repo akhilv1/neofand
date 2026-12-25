@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// One sampling round, shared by every fan.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Readings {
     /// Hottest GPU channel, °C.
     pub gpu: u8,
@@ -18,6 +18,8 @@ pub struct Readings {
     pub cpu: u8,
     /// Hottest PSU (`Tp*`) channel, °C. 0 when unavailable.
     pub psu: u8,
+    /// Every configured case sensor by SMC label, °C.
+    pub case: Vec<(String, u8)>,
     /// Total system power from SMC `PSTR`, watts. 0.0 when unavailable.
     pub watts: f32,
 }
@@ -108,6 +110,15 @@ fn demand(temp: u8, low: u8, high: u8) -> f32 {
     f32::from(temp - low) / f32::from(high - low)
 }
 
+/// Apply a fan curve to a 0.0..=1.0 demand.
+fn shape(curve: SpeedCurve, raw: f32) -> f32 {
+    match curve {
+        SpeedCurve::Linear => raw,
+        SpeedCurve::Exponential => raw * raw * raw,
+        SpeedCurve::Logarithmic => raw.cbrt(),
+    }
+}
+
 /// As [`demand`], for a watt reading against watt thresholds.
 fn demand_watts(watts: f32, low: u16, high: u16) -> f32 {
     let low = f32::from(low);
@@ -123,9 +134,17 @@ fn demand_watts(watts: f32, low: u16, high: u16) -> f32 {
     (watts - low) / (high - low)
 }
 
+impl Readings {
+    /// A case sensor's value, or 0 (no demand) for a label that was not found at
+    /// startup, which is warned about there.
+    fn case_temp(&self, label: &str) -> u8 {
+        self.case.iter().find(|(l, _)| l == label).map_or(0, |(_, t)| *t)
+    }
+}
+
 /// One signal feeding a fan's curve, with the thresholds it is measured against.
 pub struct Input {
-    pub name: &'static str,
+    pub name: String,
     pub unit: &'static str,
     pub value: f32,
     pub low: f32,
@@ -134,9 +153,9 @@ pub struct Input {
 }
 
 impl Input {
-    fn temp(name: &'static str, value: u8, low: u8, high: u8) -> Self {
+    fn temp(name: &str, value: u8, low: u8, high: u8) -> Self {
         Self {
-            name,
+            name: name.to_owned(),
             unit: "C",
             value: f32::from(value),
             low: f32::from(low),
@@ -229,7 +248,7 @@ impl FanController {
         let this = Self {
             manual_file,
             output_file,
-            config,
+            config: config.clone(),
             base_path: path,
             min_speed,
             max_speed,
@@ -276,6 +295,9 @@ impl FanController {
             },
             this.cover_open_speed
         );
+        for s in &config.case_sensors {
+            println!("neofand:   + case {} {}-{} C, linear", s.label, s.low, s.high);
+        }
         Ok(this)
     }
 
@@ -303,7 +325,7 @@ impl FanController {
     /// thresholds is the part that is easy to get wrong when reading a config.
     pub fn explain(&self, readings: &Readings) -> FanExplain {
         let c = &self.config;
-        let inputs = match c.source {
+        let mut inputs = match c.source {
             FanSource::Gpu => vec![Input::temp("gpu", readings.gpu, c.gpu_low_temp, c.gpu_high_temp)],
             FanSource::Cpu => vec![Input::temp("cpu", readings.cpu, c.cpu_low_temp, c.cpu_high_temp)],
             FanSource::GpuCpu => vec![
@@ -313,7 +335,7 @@ impl FanController {
             FanSource::Psu => vec![
                 Input::temp("psu_temp", readings.psu, c.psu_low_temp, c.psu_high_temp),
                 Input {
-                    name: "system_power",
+                    name: "system_power".to_owned(),
                     unit: "W",
                     value: readings.watts,
                     low: f32::from(c.power_low_watts),
@@ -323,19 +345,32 @@ impl FanController {
             ],
         };
 
+        let curved = inputs.len();
+        for s in &c.case_sensors {
+            inputs.push(Input::temp(&s.label, readings.case_temp(&s.label), s.low, s.high));
+        }
+
         // Whichever input asks for most is the one that set the speed. That is
         // the whole point of the multi-signal sources, and it is invisible from
         // the resulting RPM alone.
-        let winner = inputs
-            .iter()
-            .max_by(|a, b| a.demand.total_cmp(&b.demand))
-            .map_or("none", |i| i.name);
+        //
+        // Compared after the curve, because that is what reaches the fan: a cubic
+        // curve can shrink a large GPU demand below a small linear case one. On a
+        // tie (usually everything idle) the fan's own source is reported.
+        let mut winner = ("none", -1.0);
+        for (i, input) in inputs.iter().enumerate() {
+            let effective = if i < curved { shape(c.speed_curve, input.demand) } else { input.demand };
+            if effective > winner.1 {
+                winner = (input.name.as_str(), effective);
+            }
+        }
+        let winner = winner.0.to_owned();
 
         FanExplain {
             curve: c.speed_curve.to_string(),
             always_full_speed: c.always_full_speed,
             cover_open_rpm: self.cover_open_speed,
-            deciding_input: winner.to_owned(),
+            deciding_input: winner,
             inputs,
         }
     }
@@ -417,11 +452,16 @@ impl FanController {
         // Curves are applied to the normalised demand, so they stay within
         // 0.0..=1.0 for any threshold pair. Upstream applied `log` directly to a
         // temperature delta, which is non-monotonic below 1 and can go negative.
-        let shaped = match self.config.speed_curve {
-            SpeedCurve::Linear => raw,
-            SpeedCurve::Exponential => raw * raw * raw,
-            SpeedCurve::Logarithmic => raw.cbrt(),
-        };
+        let shaped = shape(config.speed_curve, raw);
+
+        // Case heat stays linear whatever the fan's curve is. The SMC starts
+        // cutting slot power at a fixed temperature, and a cubic curve would
+        // still be near idle a few degrees below it.
+        let shaped = config
+            .case_sensors
+            .iter()
+            .map(|s| demand(readings.case_temp(&s.label), s.low, s.high))
+            .fold(shaped, f32::max);
 
         let curved = self.min_speed + (shaped * (self.max_speed - self.min_speed) as f32) as u32;
         curved.max(floor)
@@ -547,5 +587,95 @@ mod damp_tests {
         assert!(swing_after <= SLEW_UP_RPM + SLEW_DOWN_RPM,
                 "per-tick swing {swing_after} should be bounded by the slew limits");
         assert!(rpm > 500 && rpm < 965, "should settle between the extremes, got {rpm}");
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::{FanController, Readings};
+    use crate::config::{FanConfig, FanSource, SpeedCurve};
+
+    fn fan(tag: &str, case: &[&str]) -> FanController {
+        let dir = std::env::temp_dir().join(format!("neofand-slot-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in [("min", "500"), ("max", "2500"), ("manual", "0"), ("output", "0")] {
+            std::fs::write(dir.join(format!("fan2_{name}")), value).unwrap();
+        }
+        let config = FanConfig {
+            gpu_low_temp: 54,
+            gpu_high_temp: 79,
+            cpu_low_temp: 70,
+            cpu_high_temp: 92,
+            psu_low_temp: 50,
+            psu_high_temp: 75,
+            power_low_watts: 350,
+            power_high_watts: 1100,
+            source: FanSource::Gpu,
+            speed_curve: SpeedCurve::Exponential,
+            always_full_speed: false,
+            cover_open_rpm: 0,
+            max_rpm: 0,
+            case_sensors: case.iter().map(|s| s.parse().unwrap()).collect(),
+        };
+        let fan = FanController::new(dir.join("fan2"), config).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        fan
+    }
+
+    fn readings(ts1a: u8, ts2e: u8) -> Readings {
+        Readings {
+            gpu: 59,
+            cpu: 63,
+            psu: 49,
+            case: vec![("TS1a".to_owned(), ts1a), ("TS2e".to_owned(), ts2e)],
+            watts: 498.0,
+        }
+    }
+
+    const BOTH: &[&str] = &["TS1a:42-56", "TS2e:85-105"];
+
+    // 2026-12-24: dies at 59 C, slots at 68 C, fans at ~500 RPM, cards braked to half speed.
+    #[test]
+    fn hot_slots_ramp_the_fan_even_when_the_dies_are_cool() {
+        let hot = readings(68, 80);
+        assert!(fan("off", &[]).calc_speed(&hot, false) < 600);
+        let on = fan("on", BOTH);
+        assert_eq!(on.calc_speed(&hot, false), 2500);
+        assert_eq!(on.explain(&hot).deciding_input, "TS1a");
+    }
+
+    #[test]
+    fn each_sensor_uses_its_own_range() {
+        // 80 C would be flat out on TS1a's range but is normal for TS2e.
+        let normal = readings(40, 80);
+        assert_eq!(
+            fan("cool", BOTH).calc_speed(&normal, false),
+            fan("cool0", &[]).calc_speed(&normal, false)
+        );
+        let on = fan("ts2e", BOTH);
+        assert_eq!(on.calc_speed(&readings(40, 95), false), 1500);
+        assert_eq!(on.explain(&readings(40, 95)).deciding_input, "TS2e");
+    }
+
+    #[test]
+    fn the_reported_winner_is_the_one_that_set_the_speed() {
+        // Live 2026-12-24: GPU 60 C has the larger raw demand (0.24 vs 0.21), but
+        // the cubic curve cuts it to 0.01, so TS1a at 45 C is what moves the fan.
+        let on = fan("win", BOTH);
+        let mut r = readings(45, 74);
+        r.gpu = 60;
+        assert_eq!(on.explain(&r).deciding_input, "TS1a");
+        r.gpu = 30;
+        r.case[0].1 = 30;
+        assert_eq!(on.explain(&r).deciding_input, "gpu");
+    }
+
+    #[test]
+    fn an_unknown_label_asks_for_nothing() {
+        let r = readings(40, 80);
+        assert_eq!(
+            fan("unk", &["XXXX:10-20"]).calc_speed(&r, false),
+            fan("unk0", &[]).calc_speed(&r, false)
+        );
     }
 }
