@@ -527,6 +527,10 @@ cover_open_rpm=1350       ; cover-off floor; 0 = 90% of maximum
 always_full_speed=false
 ; Optional per-fan overrides — omit to inherit from the profile:
 ;   gpu_low_temp, gpu_high_temp, cpu_low_temp, cpu_high_temp, speed_curve
+; Case sensors, on top of any source: SMC label, then its own ramp. Always linear, hottest
+; demand wins, empty = off (default). MacPro7,1 throttles GPUs once its slots pass ~57 C,
+; so on the GPU fans:
+;   case_sensors=TS1a:42-56, TS2a:42-56, TS3V:42-56
 ```
 
 A worked example for MacPro7,1, with every value explained, is in

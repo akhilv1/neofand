@@ -503,6 +503,46 @@ and aggregate throughput fell 0.93% (209.7 → 207.7 TF). So `GTHR`/`PZ*T` mean
 "a zone is over budget", not "the cards are being held back". **Do not infer a
 performance loss from `GTHR`** — count GEMMs.
 
+### The zone ceilings are cut on slot temperature (2026-12-24)
+
+`PZ<n>E` is not a constant. The SMC lowers it when the zone's own slot-area sensor passes **~57 °C** and restores it
+once the sensor cools. Found by testing every temperature channel against ceiling falls and rises since August:
+
+| zone | normal ceiling | sensor | best split |
+|---|---|---|---|
+| `PZ3` | 375 W | `TS1a` (= `TS1V`) | 57.2 °C |
+| `PZ4` | 375 W | `TS2a` (= `TS2V`) | 58.0 °C |
+| `PZ5` | 300 W | `TS3V` | 57.5 °C |
+
+This is a correlation, not a documented rule: each split separates falling from recovering ceilings with 72-75%
+balanced accuracy, the best of all channels for that zone. Load and history probably matter too.
+
+`TS2e` is not the trigger: it reached 94 °C under load in December with no throttling.
+
+After the cards were moved on 2026-12-24 their dies ran cooler (59 °C), so the die-driven fans idled at ~490 RPM, the
+slots reached 68 °C and the ceilings fell as low as **0 W**. `GTHR` was set for most of 13:12-20:04 and DeepSeek ran at
+**18 instead of 35 tok/s**. So "`GTHR` is announced, not enforced" above holds only for a small overshoot of a full
+ceiling; with a collapsed ceiling the brake halves throughput. Check `PZ<n>E` too, not just `GTHR`.
+
+Fix: `case_sensors=TS1a:42-56, TS2a:42-56, TS3V:42-56` on the GPU chassis fans.
+
+### Which fan cools which case sensor (2026-12-24)
+
+30 days of telemetry, each sensor regressed on fan speeds, card and CPU power and intake air. Change per +500 RPM:
+
+| sensors | fan1 | fan2+3 | fan4 | followed by |
+|---|---|---|---|---|
+| `TS1a` `TS2a` `TS3V` slots | -11 to -12 | -8 to -10 | +4 to +6 | fan2, fan3 |
+| `TS2e` slot area, 94 C is routine under load | -17 | -13 | +9 | fan2, fan3 |
+| `TPCD` `TI0d` `TI1d` | ~-1 | -2 | +1 | fan2, fan3 |
+| `TC0P`-`TC3P` CPU area | 0 to -2 | ~+0.5 | -1 to -2 | fan4 |
+| `TMWP` `TMYP` `TMZP` | -2 to +1 | ~+1 | -1 to -2 | fan4 |
+| `TM0V` `TMCa` `TM4a` memory area | -2 to -4 | +3 | -1 to -2 | fan1 |
+
+Observational, so weak: fan speeds follow load, and fan1's slot effect is probably confounded with it. fan2 and fan3
+moved identically (r = 1.000), so they cannot be told apart. Only the slot thresholds come from a known limit; the
+others start just above the 30-day maximum (`TS2e`: inside its normal range) and are a judgement call.
+
 ### Two decoding traps
 
 - **`P*` keys are not uniformly `flt`.** `PC0P`, `PMLt` and `Pf*` are `spc3`;

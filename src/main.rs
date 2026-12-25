@@ -303,6 +303,45 @@ impl TempGroup {
     }
 }
 
+/// Consecutive failed reads before a case sensor is assumed hot.
+const CASE_FAIL_LIMIT: u32 = 10;
+
+/// One SMC case sensor followed by at least one fan.
+struct CaseChannel {
+    label: String,
+    group: TempGroup,
+    last: u8,
+    failures: u32,
+}
+
+impl CaseChannel {
+    /// Current value, riding over glitches.
+    ///
+    /// A blip holds the last good value so it cannot blast the fans, but a sensor
+    /// that stays dead asks for full air: losing it silently is what would let
+    /// the SMC brake the cards unnoticed.
+    fn read(&mut self, temp_buf: &mut String) -> u8 {
+        match self.group.effective(temp_buf) {
+            Ok(temp) => {
+                self.last = temp;
+                self.failures = 0;
+            }
+            Err(_) => {
+                temp_buf.clear();
+                self.failures = self.failures.saturating_add(1);
+                if self.failures == CASE_FAIL_LIMIT {
+                    eprintln!(
+                        "neofand: WARNING case sensor {} stopped reading — assuming it is hot",
+                        self.label
+                    );
+                    self.last = u8::MAX;
+                }
+            }
+        }
+        self.last
+    }
+}
+
 /// Seconds since the epoch, or 0 if the clock is before it.
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -417,6 +456,7 @@ fn readings_changed(old: &Readings, new: &Readings) -> bool {
     old.gpu != new.gpu
         || old.cpu != new.cpu
         || old.psu != new.psu
+        || old.case != new.case
         || (old.watts - new.watts).abs() >= 5.0
 }
 
@@ -426,6 +466,7 @@ fn start_temp_loop(
     mut gpu_group: TempGroup,
     mut cpu_group: TempGroup,
     mut psu_group: TempGroup,
+    mut case_sensors: Vec<CaseChannel>,
     smc: Option<&smc::Smc>,
     cover_mode: CoverMode,
     fans: &NonEmptyVec<FanController>,
@@ -522,6 +563,10 @@ fn start_temp_loop(
             gpu: gpu_group.effective(&mut temp_buffer)?,
             cpu: cpu_group.effective(&mut temp_buffer)?,
             psu: psu_group.effective(&mut temp_buffer)?,
+            case: case_sensors
+                .iter_mut()
+                .map(|c| (c.label.clone(), c.read(&mut temp_buffer)))
+                .collect(),
             watts: smc
                 .and_then(|smc| smc.read_f32(smc::KEY_SYSTEM_POWER))
                 .unwrap_or(0.0),
@@ -533,7 +578,7 @@ fn start_temp_loop(
             .as_ref()
             .map_or(true, |old| readings_changed(old, &readings))
         {
-            last = Some(readings);
+            last = Some(readings.clone());
             for fan in fans {
                 fan.set_speed(fan.commanded_speed(&readings, cover_open))?;
             }
@@ -622,6 +667,11 @@ fn start_temp_loop(
                         name: "psu",
                         effective_c: readings.psu,
                         sensors: psu_sensors,
+                    },
+                    status::TempGroup {
+                        name: "case",
+                        effective_c: readings.case.iter().map(|(_, t)| *t).max().unwrap_or(0),
+                        sensors: readings.case.clone(),
                     },
                 ],
                 chassis_fans: fans
@@ -759,6 +809,12 @@ fn real_main() -> Result<()> {
     }
 
     // Captured before `config_fans` is consumed below.
+    let mut case_labels: Vec<String> = config_fans
+        .iter()
+        .flat_map(|f| f.case_sensors.iter().map(|s| s.label.clone()))
+        .collect();
+    case_labels.sort();
+    case_labels.dedup();
     let highest_gpu_high = config_fans
         .iter()
         .map(|f| f.gpu_high_temp)
@@ -856,6 +912,24 @@ fn real_main() -> Result<()> {
         &mut temp_buffer,
     );
 
+    let mut case_sensors = Vec::new();
+    for label in case_labels {
+        let paths = smc
+            .as_ref()
+            .map(|smc| smc.temp_paths_with_prefix(&label))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, found)| *found == label)
+            .collect::<Vec<_>>();
+        let group =
+            TempGroup::from_paths("case", paths, config.general.fall_samples, &mut temp_buffer);
+        if group.is_empty() {
+            eprintln!("neofand: WARNING case sensor {label} not found — ignoring it");
+        } else {
+            case_sensors.push(CaseChannel { label, group, last: 0, failures: 0 });
+        }
+    }
+
     // GPU temperature is the whole point of this fork; refuse to run blind to
     // it. A missing CPU group is survivable but worth shouting about, since
     // manual mode means the SMC is no longer ramping for the CPU either.
@@ -879,6 +953,7 @@ fn real_main() -> Result<()> {
         gpu_group,
         cpu_group,
         psu_group,
+        case_sensors,
         smc.as_ref(),
         config.general.cover_mode,
         &fans,

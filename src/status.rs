@@ -202,7 +202,7 @@ impl Snapshot {
                 o.push_str(&format!(
                     "        {{\"name\": \"{}\", \"unit\": \"{}\", \"value\": {:.1}, \
                      \"low\": {:.1}, \"high\": {:.1}, \"demand\": {:.3}}}{}\n",
-                    esc(inp.name),
+                    esc(&inp.name),
                     esc(inp.unit),
                     inp.value,
                     inp.low,
