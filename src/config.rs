@@ -235,6 +235,7 @@ impl Profile {
                 always_full_speed: false,
                 cover_open_rpm: 0,
                 max_rpm: 0,
+                case_sensors: Vec::new(),
             },
             // Measured: holds gfx906 at ~90 C peak / 100% top DPM level.
             Self::Balanced | Self::Custom => FanConfig {
@@ -253,6 +254,7 @@ impl Profile {
                 always_full_speed: false,
                 cover_open_rpm: 0,
                 max_rpm: 0,
+                case_sensors: Vec::new(),
             },
             // Start moving air barely above idle and reach full RPM well before
             // the throttle point. Cube-root curve front-loads the ramp.
@@ -270,12 +272,58 @@ impl Profile {
                 always_full_speed: false,
                 cover_open_rpm: 0,
                 max_rpm: 0,
+                case_sensors: Vec::new(),
             },
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// One SMC case sensor a fan follows, with its own linear ramp.
+///
+/// Thresholds are per sensor because normal temperatures differ widely: a slot
+/// sensor at 60 C is about to cost GPU power, while another board sensor idles
+/// there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseSensor {
+    /// SMC temperature label, e.g. `TS1a`.
+    pub label: String,
+    pub low: u8,
+    pub high: u8,
+}
+
+impl FromStr for CaseSensor {
+    type Err = ();
+    /// `LABEL:LOW-HIGH`, e.g. `TS1a:42-56`.
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        let (label, range) = s.trim().split_once(':').ok_or(())?;
+        let (low, high) = range.split_once('-').ok_or(())?;
+        let low: u8 = low.trim().parse().map_err(|_| ())?;
+        let high: u8 = high.trim().parse().map_err(|_| ())?;
+        let label = label.trim();
+        if label.is_empty() || high <= low {
+            return Err(());
+        }
+        Ok(Self { label: label.to_owned(), low, high })
+    }
+}
+
+/// Bad entries are reported and skipped, like every other invalid key.
+fn parse_case_sensors(props: Option<&ini::Properties>) -> Vec<CaseSensor> {
+    get_list(props, "case_sensors", Vec::new())
+        .iter()
+        .filter_map(|entry| {
+            let parsed = entry.parse().ok();
+            if parsed.is_none() {
+                eprintln!(
+                    "neofand: ignoring invalid case_sensors entry {entry:?} (want LABEL:LOW-HIGH)"
+                );
+            }
+            parsed
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
 pub struct FanConfig {
     /// GPU thresholds, applied to whichever channel `sensor_preference` selected.
     pub gpu_low_temp: u8,
@@ -312,6 +360,13 @@ pub struct FanConfig {
     /// drives it to 1522 during a cover-open ramp. Out-of-range requests are
     /// clamped by the SMC rather than rejected, so overshooting is safe.
     pub max_rpm: u32,
+    /// SMC case sensors this fan also follows, on top of `source`; whichever
+    /// asks for most wins. Always linear. Empty (the default) disables it.
+    ///
+    /// On MacPro7,1 the SMC tends to cut slot power once a slot sensor passes
+    /// ~57 C and then brakes the cards, while the GPU dies can sit at 59 C and
+    /// ask for almost no chassis air. See MACPRO71-FINDINGS.md.
+    pub case_sensors: Vec<CaseSensor>,
 }
 
 #[derive(Clone, Debug)]
@@ -739,6 +794,7 @@ fn parse(file_raw: &str, fan_count: NonZeroUsize) -> Result<Config> {
             always_full_speed: get_or(section, "always_full_speed", base.always_full_speed),
             cover_open_rpm: get_or(section, "cover_open_rpm", base.cover_open_rpm),
             max_rpm: get_or(section, "max_rpm", base.max_rpm),
+            case_sensors: parse_case_sensors(section),
         });
     }
 
@@ -890,6 +946,20 @@ pub fn load_config(fan_count: NonZeroUsize) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_sensors_parse_per_fan_and_skip_bad_entries() {
+        let raw = "[Fan2]\ncase_sensors=TS1a:42-56, TS2e:85-105, bad, TX:60-50, TY:x-9\n";
+        let config = parse(raw, NonZeroUsize::new(2).unwrap()).unwrap();
+        assert!(config.fans[0].case_sensors.is_empty());
+        assert_eq!(
+            config.fans[1].case_sensors,
+            vec![
+                CaseSensor { label: "TS1a".to_owned(), low: 42, high: 56 },
+                CaseSensor { label: "TS2e".to_owned(), low: 85, high: 105 },
+            ]
+        );
+    }
 
     fn cfg(low: u8, high: u8) -> GpuFanConfig {
         GpuFanConfig {
