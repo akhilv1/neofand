@@ -17,7 +17,7 @@
 //! ## Endpoints
 //!
 //! * `GET /` — the dashboard, a single self-contained page.
-//! * `GET /api/metrics` — every channel, with its subsystem, unit and row count.
+//! * `GET /api/metrics` — every channel, with its subsystem, unit and last sample time.
 //! * `GET /api/series?subsystem=&name=&from=&to=&step=` — one series,
 //!   bucket-averaged to `step` seconds. `name` accepts a comma-separated list.
 //! * `GET /api/latest` — the most recent value of every channel.
@@ -562,11 +562,14 @@ fn esc(s: &str) -> String {
 
 fn api_metrics(db_path: &str) -> Result<String, String> {
     let connection = open(db_path)?;
+    // No row count: counting reads the whole sample table (53M rows, 7-75 s on
+    // the live store), which can never finish inside QUERY_TIMEOUT. MAX(ts) is
+    // one index seek per metric; see `api_latest`.
     let mut statement = connection
         .prepare(
-            "SELECT m.subsystem, m.name, m.unit, COUNT(s.ts), MAX(s.ts)
-             FROM metric m LEFT JOIN sample s ON s.metric_id = m.id
-             GROUP BY m.id ORDER BY m.subsystem, m.name",
+            "SELECT m.subsystem, m.name, m.unit,
+                    (SELECT MAX(ts) FROM sample WHERE metric_id = m.id)
+             FROM metric m ORDER BY m.subsystem, m.name",
         )
         .map_err(|e| e.to_string())?;
 
@@ -576,8 +579,7 @@ fn api_metrics(db_path: &str) -> Result<String, String> {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -585,17 +587,16 @@ fn api_metrics(db_path: &str) -> Result<String, String> {
     let mut out = String::from("[");
     let mut first = true;
     for row in rows {
-        let (subsystem, name, unit, count, last) = row.map_err(|e| e.to_string())?;
+        let (subsystem, name, unit, last) = row.map_err(|e| e.to_string())?;
         if !first {
             out.push(',');
         }
         first = false;
         out.push_str(&format!(
-            "{{\"subsystem\":\"{}\",\"name\":\"{}\",\"unit\":\"{}\",\"points\":{},\"last_ts\":{}}}",
+            "{{\"subsystem\":\"{}\",\"name\":\"{}\",\"unit\":\"{}\",\"last_ts\":{}}}",
             esc(&subsystem),
             esc(&name),
             esc(&unit),
-            count,
             last.map_or_else(|| "null".to_owned(), |v| v.to_string())
         ));
     }
@@ -956,6 +957,25 @@ mod security_tests {
         assert!(series_names(&"x".repeat(129)).is_err());
         let names = (0..=MAX_SERIES).map(|n| format!("metric{n}")).collect::<Vec<_>>().join(",");
         assert!(series_names(&names).is_err());
+    }
+
+    #[test]
+    fn metrics_lists_every_channel_without_scanning_samples() {
+        let path = std::env::temp_dir().join(format!("neofand-metrics-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE metric (id INTEGER PRIMARY KEY, subsystem TEXT, name TEXT, unit TEXT);
+             CREATE TABLE sample (metric_id INTEGER, ts INTEGER, value REAL,
+                                  PRIMARY KEY (metric_id, ts)) WITHOUT ROWID;
+             INSERT INTO metric VALUES (1,'gpu','a','C'), (2,'gpu','b','W');
+             INSERT INTO sample VALUES (1,10,1.0), (1,20,2.0);").unwrap();
+        let out = api_metrics(path.to_str().unwrap());
+        drop(connection);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(out.unwrap(), concat!(
+            r#"[{"subsystem":"gpu","name":"a","unit":"C","last_ts":20},"#,
+            r#"{"subsystem":"gpu","name":"b","unit":"W","last_ts":null}]"#));
     }
 
     #[test]
