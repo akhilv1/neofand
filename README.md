@@ -294,6 +294,22 @@ by default; set `use_nvml=false` under `[Gpu]` to disable.
 Build without the dependency entirely using `cargo build --release
 --no-default-features`; the backend compiles to a no-op stub.
 
+### `power_limit_watts`
+
+Board power cap applied to every NVIDIA card at startup, in watts, under
+`[Gpu]`. Default `0` leaves the driver default alone.
+
+```ini
+power_limit_watts=250
+```
+
+The driver resets power limits to the card default on every boot, so a cap set
+by hand with `nvidia-smi -pl` silently disappears after a reboot. On a machine
+plugged straight into the wall that brings back the full stock draw (3 x 300 W on
+three A6000s). The value is clamped to the range each card accepts, and each
+card's result is logged as `nvml [N] power limit ... W`. The cap is not removed
+when the daemon stops: it is a safety limit, not a fan setting.
+
 ### Sensor semantics differ from AMD — read this before tuning
 
 NVML's temperature API has exactly **one** sensor variant, `Gpu`. There is **no
